@@ -1,7 +1,10 @@
 // Layar Transaksi Kasir POS (Point of Sale) & Keranjang Belanja Dinamis SmartKasir
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../helpers/database_helper.dart';
 import '../models/produk.dart';
 import '../models/pelanggan.dart';
@@ -41,11 +44,18 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
   // State Keranjang Belanja Dinamis (In-Memory Cart State)
   final Map<int, CartItem> _cart = {};
 
-  // Perhitungan Akumulasi Keranjang
+  // Perhitungan Akumulasi Keranjang + Live Tweak 1 (Diskon Member CRM 5%)
+  bool get _isMember => _pelangganTerpilih != null;
+
   int get _totalItemCart =>
       _cart.values.fold(0, (sum, item) => sum + item.kuantiti);
-  double get _totalBelanjaCart =>
+
+  double get _subtotalCart =>
       _cart.values.fold(0.0, (sum, item) => sum + item.subtotal);
+
+  double get _diskonMember => _isMember ? (_subtotalCart * 0.05) : 0.0;
+
+  double get _totalBelanjaCart => _subtotalCart - _diskonMember;
 
   @override
   void initState() {
@@ -84,7 +94,7 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
     });
   }
 
-  // Menambahkan produk ke dalam keranjang
+  // Menambahkan produk ke dalam keranjang dengan proteksi stok fisik
   void _tambahKeCart(Produk produk) {
     if (produk.stok <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -104,7 +114,7 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                'Maksimal kuantiti ${produk.nama} mencapai sisa stok (${produk.stok})',
+                'Stok tidak mencukupi! Maksimal ${produk.nama} hanya ${produk.stok} unit.',
               ),
               backgroundColor: Colors.orange.shade800,
               duration: const Duration(seconds: 1),
@@ -144,6 +154,128 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
       _cart.clear();
       _pelangganTerpilih = null;
     });
+  }
+
+  // Live Tweak 3: Format Teks Struk Thermal 58mm
+  String _buatTeksStrukThermal({
+    required String nomorFaktur,
+    required String waktu,
+    required String namaPelanggan,
+    required List<DetailTransaksi> items,
+    required double subtotal,
+    required double diskon,
+    required double totalAkhir,
+    required double bayar,
+    required double kembali,
+    required String metode,
+  }) {
+    final buffer = StringBuffer();
+    buffer.writeln('================================');
+    buffer.writeln('       TOKO SMARTKASIR          ');
+    buffer.writeln('   Politeknik Negeri Banjarmasin');
+    buffer.writeln('================================');
+    buffer.writeln('No Faktur : $nomorFaktur');
+    buffer.writeln('Waktu     : $waktu');
+    buffer.writeln('Kasir     : $_activeCashierName');
+    buffer.writeln('Pelanggan : $namaPelanggan');
+    buffer.writeln('Metode    : $metode');
+    buffer.writeln('--------------------------------');
+    for (final d in items) {
+      buffer.writeln(d.namaProduk);
+      buffer.writeln(
+        '  ${d.jumlahQty} x ${_currency.format(d.hargaSatuan)} = ${_currency.format(d.subtotal)}',
+      );
+    }
+    buffer.writeln('--------------------------------');
+    buffer.writeln('Subtotal  : ${_currency.format(subtotal)}');
+    if (diskon > 0) {
+      buffer.writeln('Diskon 5% : -${_currency.format(diskon)}');
+    }
+    buffer.writeln('TOTAL     : ${_currency.format(totalAkhir)}');
+    buffer.writeln('Bayar     : ${_currency.format(bayar)}');
+    buffer.writeln('Kembali   : ${_currency.format(kembali)}');
+    buffer.writeln('================================');
+    buffer.writeln(' Terima Kasih Atas Kunjungan Anda');
+    buffer.writeln('================================');
+    return buffer.toString();
+  }
+
+  // Live Tweak 3: Buka Versi Cetak / Simpan PDF di Browser
+  Future<void> _cetakStrukPdf({
+    required String nomorFaktur,
+    required String waktu,
+    required String namaPelanggan,
+    required List<DetailTransaksi> items,
+    required double subtotal,
+    required double diskon,
+    required double totalAkhir,
+    required double bayar,
+    required double kembali,
+    required String metode,
+  }) async {
+    final rowsHtml =
+        items
+            .map(
+              (d) => '''
+          <tr>
+            <td>${d.namaProduk}<br><small>${d.jumlahQty} x ${_currency.format(d.hargaSatuan)}</small></td>
+            <td style="text-align:right;">${_currency.format(d.subtotal)}</td>
+          </tr>
+        ''',
+            )
+            .join();
+
+    final diskonHtml =
+        diskon > 0
+            ? '<tr><td>Diskon Member CRM (5%)</td><td style="text-align:right;color:green;">-${_currency.format(diskon)}</td></tr>'
+            : '';
+
+    final html = '''
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Struk $nomorFaktur</title>
+  <style>
+    body { font-family: 'Courier New', monospace; width: 300px; margin: 20px auto; color: #111; }
+    h2, p { text-align: center; margin: 4px 0; }
+    hr { border: 1px dashed #444; }
+    table { width: 100%; font-size: 13px; border-collapse: collapse; }
+    td { padding: 4px 0; vertical-align: top; }
+    .bold { font-weight: bold; }
+    @media print { .no-print { display: none; } }
+  </style>
+</head>
+<body onload="window.print()">
+  <h2>SMARTKASIR POS</h2>
+  <p>Banjarmasin - Kalimantan Selatan</p>
+  <hr>
+  <table>
+    <tr><td>Faktur</td><td style="text-align:right;">$nomorFaktur</td></tr>
+    <tr><td>Waktu</td><td style="text-align:right;">$waktu</td></tr>
+    <tr><td>Kasir</td><td style="text-align:right;">$_activeCashierName</td></tr>
+    <tr><td>Pelanggan</td><td style="text-align:right;">$namaPelanggan</td></tr>
+    <tr><td>Metode</td><td style="text-align:right;">$metode</td></tr>
+  </table>
+  <hr>
+  <table>$rowsHtml</table>
+  <hr>
+  <table>
+    <tr><td>Subtotal</td><td style="text-align:right;">${_currency.format(subtotal)}</td></tr>
+    $diskonHtml
+    <tr class="bold"><td>TOTAL</td><td style="text-align:right;">${_currency.format(totalAkhir)}</td></tr>
+    <tr><td>Bayar</td><td style="text-align:right;">${_currency.format(bayar)}</td></tr>
+    <tr class="bold"><td>Kembali</td><td style="text-align:right;">${_currency.format(kembali)}</td></tr>
+  </table>
+  <hr>
+  <p>Terima kasih telah berbelanja!</p>
+  <p class="no-print"><button onclick="window.print()">Cetak / Simpan PDF</button></p>
+</body>
+</html>
+''';
+
+    final uri = Uri.dataFromString(html, mimeType: 'text/html', encoding: utf8);
+    await launchUrl(uri);
   }
 
   @override
@@ -198,93 +330,136 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             color: Colors.white,
-            child: Row(
+            child: Column(
               children: [
-                // Info Kasir Aktif
-                Expanded(
-                  child: Row(
-                    children: [
-                      CircleAvatar(
-                        radius: 16,
-                        backgroundColor: const Color(
-                          0xFF1E3A8A,
-                        ).withValues(alpha: 0.1),
-                        child: const Icon(
-                          Icons.badge_outlined,
-                          size: 18,
-                          color: Color(0xFF1E3A8A),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'Kasir Bertugas:',
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: Colors.grey,
-                              ),
-                            ),
-                            Text(
-                              _activeCashierName,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                                color: Color(0xFF1E3A8A),
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 12),
-                // Dropdown Pilihan Pelanggan CRM
-                Expanded(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    decoration: BoxDecoration(
-                      border: Border.all(color: Colors.grey.shade300),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: DropdownButtonHideUnderline(
-                      child: DropdownButton<Pelanggan?>(
-                        value: _pelangganTerpilih,
-                        isExpanded: true,
-                        hint: const Text(
-                          'Pelanggan Umum',
-                          style: TextStyle(fontSize: 12),
-                        ),
-                        items: [
-                          const DropdownMenuItem<Pelanggan?>(
-                            value: null,
-                            child: Text(
-                              'Pelanggan Umum',
-                              style: TextStyle(fontSize: 12),
+                Row(
+                  children: [
+                    // Info Kasir Aktif
+                    Expanded(
+                      child: Row(
+                        children: [
+                          CircleAvatar(
+                            radius: 16,
+                            backgroundColor: const Color(
+                              0xFF1E3A8A,
+                            ).withValues(alpha: 0.1),
+                            child: const Icon(
+                              Icons.badge_outlined,
+                              size: 18,
+                              color: Color(0xFF1E3A8A),
                             ),
                           ),
-                          ..._daftarPelanggan.map(
-                            (p) => DropdownMenuItem<Pelanggan?>(
-                              value: p,
-                              child: Text(
-                                '${p.namaPelanggan} (${p.kodePelanggan})',
-                                style: const TextStyle(fontSize: 12),
-                              ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Kasir Bertugas:',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    color: Colors.grey,
+                                  ),
+                                ),
+                                Text(
+                                  _activeCashierName,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF1E3A8A),
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
                             ),
                           ),
                         ],
-                        onChanged: (val) {
-                          setState(() => _pelangganTerpilih = val);
-                        },
                       ),
                     ),
-                  ),
+                    const SizedBox(width: 12),
+                    // Dropdown Pilihan Pelanggan CRM
+                    Expanded(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        decoration: BoxDecoration(
+                          border: Border.all(
+                            color:
+                                _isMember
+                                    ? Colors.green.shade600
+                                    : Colors.grey.shade300,
+                          ),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<Pelanggan?>(
+                            value: _pelangganTerpilih,
+                            isExpanded: true,
+                            hint: const Text(
+                              'Pelanggan Umum',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                            items: [
+                              const DropdownMenuItem<Pelanggan?>(
+                                value: null,
+                                child: Text(
+                                  'Pelanggan Umum',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ),
+                              ..._daftarPelanggan.map(
+                                (p) => DropdownMenuItem<Pelanggan?>(
+                                  value: p,
+                                  child: Text(
+                                    '${p.namaPelanggan} (${p.kodePelanggan})',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                              ),
+                            ],
+                            onChanged: (val) {
+                              setState(() => _pelangganTerpilih = val);
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
+                // Live Tweak 1: Banner Info Diskon Member CRM 5%
+                if (_isMember)
+                  Container(
+                    margin: const EdgeInsets.only(top: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.green.shade50,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: Colors.green.shade200),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.discount_outlined,
+                          size: 15,
+                          color: Colors.green.shade800,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'Diskon Khusus Member CRM 5% aktif untuk ${_pelangganTerpilih!.namaPelanggan}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.green.shade800,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
             ),
           ),
@@ -396,7 +571,7 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 100),
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: 2,
-                    mainAxisExtent: 180,
+                    mainAxisExtent: 185,
                     crossAxisSpacing: 10,
                     mainAxisSpacing: 10,
                   ),
@@ -405,18 +580,22 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                     final p = produkList[index];
                     final inCartQty = _cart[p.id]?.kuantiti ?? 0;
                     final isOutOfStock = p.stok <= 0;
+                    // Live Tweak 2: Deteksi stok menipis < 5
+                    final isLowStock = p.stok > 0 && p.stok < 5;
 
                     return Card(
                       elevation: 1,
-                      color: Colors.white,
+                      color: isOutOfStock ? Colors.grey.shade100 : Colors.white,
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
                         side: BorderSide(
                           color:
                               inCartQty > 0
                                   ? const Color(0xFF1E3A8A)
-                                  : Colors.transparent,
-                          width: inCartQty > 0 ? 1.5 : 0,
+                                  : (isLowStock
+                                      ? Colors.orange.shade400
+                                      : Colors.transparent),
+                          width: (inCartQty > 0 || isLowStock) ? 1.5 : 0,
                         ),
                       ),
                       child: InkWell(
@@ -470,9 +649,13 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                               // Nama Produk
                               Text(
                                 p.nama,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontWeight: FontWeight.bold,
                                   fontSize: 13,
+                                  color:
+                                      isOutOfStock
+                                          ? Colors.grey
+                                          : Colors.black87,
                                 ),
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
@@ -488,39 +671,61 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                                 ),
                               ),
                               const SizedBox(height: 4),
-                              // Indikator Stok
-                              Row(
-                                children: [
-                                  Icon(
-                                    isOutOfStock
-                                        ? Icons.cancel_outlined
-                                        : Icons.inventory_2_outlined,
-                                    size: 12,
-                                    color:
-                                        isOutOfStock
-                                            ? Colors.red
-                                            : (p.stok <= 5
-                                                ? Colors.orange
-                                                : Colors.green),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    isOutOfStock
-                                        ? 'Stok Habis'
-                                        : 'Stok: ${p.stok}',
-                                    style: TextStyle(
-                                      fontSize: 10,
+                              // Live Tweak 2: Badge Indikator Stok & Peringatan Menipis < 5
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color:
+                                      isOutOfStock
+                                          ? Colors.red.shade50
+                                          : (isLowStock
+                                              ? Colors.orange.shade50
+                                              : Colors.green.shade50),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      isOutOfStock
+                                          ? Icons.cancel_outlined
+                                          : (isLowStock
+                                              ? Icons.warning_amber_rounded
+                                              : Icons.inventory_2_outlined),
+                                      size: 12,
                                       color:
                                           isOutOfStock
                                               ? Colors.red
-                                              : Colors.grey.shade700,
-                                      fontWeight:
-                                          isOutOfStock
-                                              ? FontWeight.bold
-                                              : FontWeight.normal,
+                                              : (isLowStock
+                                                  ? Colors.orange.shade800
+                                                  : Colors.green.shade700),
                                     ),
-                                  ),
-                                ],
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      isOutOfStock
+                                          ? 'Stok Habis'
+                                          : (isLowStock
+                                              ? 'Menipis: ${p.stok}'
+                                              : 'Stok: ${p.stok}'),
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        color:
+                                            isOutOfStock
+                                                ? Colors.red
+                                                : (isLowStock
+                                                    ? Colors.orange.shade900
+                                                    : Colors.green.shade800),
+                                        fontWeight:
+                                            (isOutOfStock || isLowStock)
+                                                ? FontWeight.bold
+                                                : FontWeight.normal,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ],
                           ),
@@ -563,19 +768,43 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '$_totalItemCart item dipilih',
-                            style: const TextStyle(
+                            _isMember
+                                ? '$_totalItemCart item • Diskon Member 5%'
+                                : '$_totalItemCart item dipilih',
+                            style: TextStyle(
                               fontSize: 11,
-                              color: Colors.grey,
+                              color:
+                                  _isMember
+                                      ? Colors.green.shade700
+                                      : Colors.grey,
+                              fontWeight:
+                                  _isMember
+                                      ? FontWeight.bold
+                                      : FontWeight.normal,
                             ),
                           ),
-                          Text(
-                            _currency.format(_totalBelanjaCart),
-                            style: const TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF1E3A8A),
-                            ),
+                          Row(
+                            children: [
+                              Text(
+                                _currency.format(_totalBelanjaCart),
+                                style: const TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF1E3A8A),
+                                ),
+                              ),
+                              if (_isMember) ...[
+                                const SizedBox(width: 6),
+                                Text(
+                                  _currency.format(_subtotalCart),
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: Colors.grey,
+                                    decoration: TextDecoration.lineThrough,
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ],
                       ),
@@ -764,6 +993,46 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                     ),
                     const Divider(),
 
+                    // Rincian Subtotal & Diskon Member CRM 5%
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'Subtotal Belanja:',
+                          style: TextStyle(fontSize: 12, color: Colors.grey),
+                        ),
+                        Text(
+                          _currency.format(_subtotalCart),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ],
+                    ),
+                    if (_isMember) ...[
+                      const SizedBox(height: 4),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Diskon Member CRM (5%):',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.green.shade700,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          Text(
+                            '-${_currency.format(_diskonMember)}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.green.shade700,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 6),
+
                     // Ringkasan Total Belanja
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -878,6 +1147,15 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                             'Pelanggan: ${_pelangganTerpilih?.namaPelanggan ?? "Pelanggan Umum"}',
                             style: const TextStyle(fontSize: 11),
                           ),
+                          if (_isMember)
+                            Text(
+                              'Hemat Diskon Member 5%: ${_currency.format(_diskonMember)}',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.green.shade700,
+                              ),
+                            ),
                         ],
                       ),
                     ),
@@ -1052,7 +1330,14 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
   ) async {
     try {
       final nomorFaktur = await DatabaseHelper.instance.generateNomorFaktur();
-      final nowStr = DateTime.now().toIso8601String();
+      final now = DateTime.now();
+      final nowStr = now.toIso8601String();
+      final waktuFormatted = DateFormat('dd/MM/yyyy HH:mm').format(now);
+      final namaPelanggan =
+          _pelangganTerpilih?.namaPelanggan ?? 'Pelanggan Umum';
+      final subtotalSnapshot = _subtotalCart;
+      final diskonSnapshot = _diskonMember;
+      final totalAkhirSnapshot = _totalBelanjaCart;
 
       // Buat objek Transaksi Induk
       final trx = Transaksi(
@@ -1061,7 +1346,7 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
         idKaryawan: _activeCashierId,
         idPelanggan: _pelangganTerpilih?.id,
         totalItem: _totalItemCart,
-        totalBelanja: _totalBelanjaCart,
+        totalBelanja: totalAkhirSnapshot,
         nominalBayar: nominalBayar,
         nominalKembali: kembali,
         metodePembayaran: metode,
@@ -1072,8 +1357,7 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
       final details =
           _cart.values.map((item) {
             return DetailTransaksi(
-              idTransaksi:
-                  0, // Diisi otomatis oleh DatabaseHelper.simpanTransaksi
+              idTransaksi: 0,
               idProduk: item.produk.id!,
               namaProduk: item.produk.nama,
               hargaSatuan: item.produk.hargaJual,
@@ -1085,7 +1369,7 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
       // Eksekusi ACID Transaction
       await DatabaseHelper.instance.simpanTransaksi(trx, details);
 
-      // Tampilkan Dialog Sukses & Cetak Nota
+      // Tampilkan Dialog Sukses & Opsi Ekspor Struk Thermal / PDF
       if (mounted) {
         showDialog(
           context: context,
@@ -1107,20 +1391,37 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                       'No Faktur: $nomorFaktur',
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
-                    Text(
-                      'Waktu: ${DateFormat('dd/MM/yyyy HH:mm').format(DateTime.now())}',
-                    ),
+                    Text('Waktu: $waktuFormatted'),
                     Text('Kasir: $_activeCashierName'),
-                    Text(
-                      'Pelanggan: ${_pelangganTerpilih?.namaPelanggan ?? "Pelanggan Umum"}',
-                    ),
+                    Text('Pelanggan: $namaPelanggan'),
                     const Divider(),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text('Subtotal:'),
+                        Text(_currency.format(subtotalSnapshot)),
+                      ],
+                    ),
+                    if (diskonSnapshot > 0)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Diskon Member 5%:',
+                            style: TextStyle(color: Colors.green.shade700),
+                          ),
+                          Text(
+                            '-${_currency.format(diskonSnapshot)}',
+                            style: TextStyle(color: Colors.green.shade700),
+                          ),
+                        ],
+                      ),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         const Text('Total Belanja:'),
                         Text(
-                          _currency.format(_totalBelanjaCart),
+                          _currency.format(totalAkhirSnapshot),
                           style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
                       ],
@@ -1148,6 +1449,52 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                   ],
                 ),
                 actions: [
+                  // Live Tweak 3: Salin Teks Struk Thermal
+                  TextButton.icon(
+                    icon: const Icon(Icons.copy, size: 16),
+                    label: const Text('Struk Thermal'),
+                    onPressed: () {
+                      final teks = _buatTeksStrukThermal(
+                        nomorFaktur: nomorFaktur,
+                        waktu: waktuFormatted,
+                        namaPelanggan: namaPelanggan,
+                        items: details,
+                        subtotal: subtotalSnapshot,
+                        diskon: diskonSnapshot,
+                        totalAkhir: totalAkhirSnapshot,
+                        bayar: nominalBayar,
+                        kembali: kembali,
+                        metode: metode,
+                      );
+                      Clipboard.setData(ClipboardData(text: teks));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Format struk thermal berhasil disalin ke clipboard!',
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                  // Live Tweak 3: Cetak / Simpan PDF
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.print_outlined, size: 16),
+                    label: const Text('Cetak / PDF'),
+                    onPressed: () {
+                      _cetakStrukPdf(
+                        nomorFaktur: nomorFaktur,
+                        waktu: waktuFormatted,
+                        namaPelanggan: namaPelanggan,
+                        items: details,
+                        subtotal: subtotalSnapshot,
+                        diskon: diskonSnapshot,
+                        totalAkhir: totalAkhirSnapshot,
+                        bayar: nominalBayar,
+                        kembali: kembali,
+                        metode: metode,
+                      );
+                    },
+                  ),
                   ElevatedButton(
                     style: ElevatedButton.styleFrom(
                       backgroundColor: const Color(0xFF1E3A8A),
@@ -1155,7 +1502,7 @@ class _TransaksiPosPageState extends State<TransaksiPosPage> {
                     onPressed: () {
                       Navigator.pop(ctx);
                       _resetCart();
-                      _muatKatalogProduk(); // Refresh stok katalog produk
+                      _muatKatalogProduk();
                     },
                     child: const Text(
                       'Transaksi Baru',

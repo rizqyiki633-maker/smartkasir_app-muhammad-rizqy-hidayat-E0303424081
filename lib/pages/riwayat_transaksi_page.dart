@@ -1,6 +1,9 @@
 // Layar Riwayat Penjualan & Rekapitulasi Omzet Kasir SmartKasir
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../helpers/database_helper.dart';
 import '../models/transaksi.dart';
@@ -36,6 +39,142 @@ class _RiwayatTransaksiPageState extends State<RiwayatTransaksiPage> {
       _transaksiFuture = DatabaseHelper.instance.getAllTransaksi();
       _omzetFuture = DatabaseHelper.instance.getRingkasanOmzetHariIni();
     });
+  }
+
+  // Live Tweak 3: Ekspor Rekap Laporan Omzet & Daftar Faktur ke PDF / Print Browser
+  Future<void> _eksporLaporanOmzetPdf() async {
+    final daftar = await DatabaseHelper.instance.getAllTransaksi();
+    final ringkasan = await DatabaseHelper.instance.getRingkasanOmzetHariIni();
+    final omzet = ringkasan['total_omzet'] ?? 0.0;
+    final totalTrx = ringkasan['total_transaksi'] ?? 0;
+    final totalItem = ringkasan['total_item_terjual'] ?? 0;
+    final tglCetak = DateFormat('dd MMMM yyyy, HH:mm').format(DateTime.now());
+
+    final rowsHtml =
+        daftar
+            .map(
+              (t) => '''
+          <tr>
+            <td>${t.nomorFaktur}</td>
+            <td>${_formatTanggal(t.tanggalTransaksi)}</td>
+            <td>${t.namaKasirOrDefault}</td>
+            <td>${t.namaPelanggan ?? 'Pelanggan Umum'}</td>
+            <td>${t.metodePembayaran}</td>
+            <td style="text-align:right;">${_currency.format(t.totalBelanja)}</td>
+          </tr>
+        ''',
+            )
+            .join();
+
+    final html = '''
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Laporan Penjualan SmartKasir</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 24px; color: #1f2937; }
+    h1 { color: #1E3A8A; margin-bottom: 4px; }
+    .sub { color: #6b7280; font-size: 13px; margin-bottom: 16px; }
+    .summary { display: flex; gap: 16px; margin-bottom: 20px; }
+    .box { border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 16px; flex: 1; }
+    .box-title { font-size: 12px; color: #6b7280; }
+    .box-val { font-size: 18px; font-weight: bold; color: #1E3A8A; margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th { background: #1E3A8A; color: white; text-align: left; padding: 8px; }
+    td { border-bottom: 1px solid #e5e7eb; padding: 8px; }
+    @media print { .no-print { display: none; } }
+  </style>
+</head>
+<body onload="window.print()">
+  <h1>Laporan Penjualan & Rekap Omzet SmartKasir</h1>
+  <div class="sub">Dicetak pada: $tglCetak</div>
+  <div class="summary">
+    <div class="box"><div class="box-title">Omzet Hari Ini</div><div class="box-val">${_currency.format(omzet)}</div></div>
+    <div class="box"><div class="box-title">Transaksi Hari Ini</div><div class="box-val">$totalTrx Faktur</div></div>
+    <div class="box"><div class="box-title">Item Terjual Hari Ini</div><div class="box-val">$totalItem Pcs</div></div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>No Faktur</th>
+        <th>Waktu</th>
+        <th>Kasir</th>
+        <th>Pelanggan</th>
+        <th>Metode</th>
+        <th style="text-align:right;">Total</th>
+      </tr>
+    </thead>
+    <tbody>$rowsHtml</tbody>
+  </table>
+  <p class="no-print" style="margin-top:16px;"><button onclick="window.print()">Cetak / Simpan sebagai PDF</button></p>
+</body>
+</html>
+''';
+
+    final uri = Uri.dataFromString(html, mimeType: 'text/html', encoding: utf8);
+    await launchUrl(uri);
+  }
+
+  // Live Tweak 3: Cetak Struk Faktur Terpilih ke PDF / Print
+  Future<void> _cetakDetailFakturPdf(
+    Transaksi trx,
+    List<DetailTransaksi> details,
+  ) async {
+    final rowsHtml =
+        details
+            .map(
+              (d) => '''
+          <tr>
+            <td>${d.namaProduk}<br><small>${d.jumlahQty} x ${_currency.format(d.hargaSatuan)}</small></td>
+            <td style="text-align:right;">${_currency.format(d.subtotal)}</td>
+          </tr>
+        ''',
+            )
+            .join();
+
+    final html = '''
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Struk ${trx.nomorFaktur}</title>
+  <style>
+    body { font-family: 'Courier New', monospace; width: 300px; margin: 20px auto; color: #111; }
+    h2, p { text-align: center; margin: 4px 0; }
+    hr { border: 1px dashed #444; }
+    table { width: 100%; font-size: 13px; border-collapse: collapse; }
+    td { padding: 4px 0; vertical-align: top; }
+    .bold { font-weight: bold; }
+  </style>
+</head>
+<body onload="window.print()">
+  <h2>SMARTKASIR POS</h2>
+  <p>Salinan Struk Digital</p>
+  <hr>
+  <table>
+    <tr><td>Faktur</td><td style="text-align:right;">${trx.nomorFaktur}</td></tr>
+    <tr><td>Waktu</td><td style="text-align:right;">${_formatTanggal(trx.tanggalTransaksi)}</td></tr>
+    <tr><td>Kasir</td><td style="text-align:right;">${trx.namaKasirOrDefault}</td></tr>
+    <tr><td>Pelanggan</td><td style="text-align:right;">${trx.namaPelanggan ?? 'Pelanggan Umum'}</td></tr>
+    <tr><td>Metode</td><td style="text-align:right;">${trx.metodePembayaran}</td></tr>
+  </table>
+  <hr>
+  <table>$rowsHtml</table>
+  <hr>
+  <table>
+    <tr class="bold"><td>TOTAL</td><td style="text-align:right;">${_currency.format(trx.totalBelanja)}</td></tr>
+    <tr><td>Bayar</td><td style="text-align:right;">${_currency.format(trx.nominalBayar)}</td></tr>
+    <tr class="bold"><td>Kembali</td><td style="text-align:right;">${_currency.format(trx.nominalKembali)}</td></tr>
+  </table>
+  <hr>
+  <p>Terima kasih!</p>
+</body>
+</html>
+''';
+
+    final uri = Uri.dataFromString(html, mimeType: 'text/html', encoding: utf8);
+    await launchUrl(uri);
   }
 
   // Membuka modal dialog rincian barang belanjaan pada suatu faktur
@@ -76,7 +215,7 @@ class _RiwayatTransaksiPageState extends State<RiwayatTransaksiPage> {
                   style: const TextStyle(fontSize: 12, color: Colors.grey),
                 ),
                 Text(
-                  'Kasir: ${trx.namaKaryawan ?? "Kasir"}',
+                  'Kasir: ${trx.namaKasirOrDefault}',
                   style: const TextStyle(fontSize: 12),
                 ),
                 Text(
@@ -187,6 +326,43 @@ class _RiwayatTransaksiPageState extends State<RiwayatTransaksiPage> {
             ),
           ),
           actions: [
+            TextButton.icon(
+              icon: const Icon(Icons.copy, size: 16),
+              label: const Text('Struk Thermal'),
+              onPressed: () {
+                final sb =
+                    StringBuffer()
+                      ..writeln('SMARTKASIR POS - ${trx.nomorFaktur}')
+                      ..writeln(
+                        'Waktu: ${_formatTanggal(trx.tanggalTransaksi)}',
+                      )
+                      ..writeln('Kasir: ${trx.namaKasirOrDefault}')
+                      ..writeln('Pelanggan: ${trx.namaPelanggan ?? "Umum"}')
+                      ..writeln('--------------------------------');
+                for (final d in details) {
+                  sb.writeln(
+                    '${d.namaProduk} (${d.jumlahQty}x) = ${_currency.format(d.subtotal)}',
+                  );
+                }
+                sb
+                  ..writeln('--------------------------------')
+                  ..writeln('TOTAL: ${_currency.format(trx.totalBelanja)}')
+                  ..writeln('Bayar: ${_currency.format(trx.nominalBayar)}')
+                  ..writeln('Kembali: ${_currency.format(trx.nominalKembali)}');
+
+                Clipboard.setData(ClipboardData(text: sb.toString()));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Teks struk thermal disalin ke clipboard!'),
+                  ),
+                );
+              },
+            ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.print_outlined, size: 16),
+              label: const Text('Cetak / PDF'),
+              onPressed: () => _cetakDetailFakturPdf(trx, details),
+            ),
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: const Text('Tutup'),
@@ -215,6 +391,11 @@ class _RiwayatTransaksiPageState extends State<RiwayatTransaksiPage> {
         title: const Text('Riwayat Penjualan & Laporan'),
         centerTitle: true,
         actions: [
+          IconButton(
+            icon: const Icon(Icons.picture_as_pdf_outlined),
+            tooltip: 'Ekspor Laporan PDF',
+            onPressed: _eksporLaporanOmzetPdf,
+          ),
           IconButton(
             icon: const Icon(Icons.refresh),
             tooltip: 'Segarkan Laporan',
@@ -474,7 +655,7 @@ class _RiwayatTransaksiPageState extends State<RiwayatTransaksiPage> {
                                 ),
                               ),
                               Text(
-                                'Kasir: ${trx.namaKaryawan ?? "Ahmad"} | Member: ${trx.namaPelanggan ?? "Umum"}',
+                                'Kasir: ${trx.namaKasirOrDefault} | Member: ${trx.namaPelanggan ?? "Umum"}',
                                 style: const TextStyle(
                                   fontSize: 11,
                                   color: Colors.black54,
@@ -515,4 +696,8 @@ class _RiwayatTransaksiPageState extends State<RiwayatTransaksiPage> {
       ),
     );
   }
+}
+
+extension on Transaksi {
+  String get namaKasirOrDefault => namaKaryawan ?? 'Ahmad Kasir';
 }
